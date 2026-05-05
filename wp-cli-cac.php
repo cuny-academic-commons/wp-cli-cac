@@ -129,9 +129,27 @@ class CAC_Command extends WP_CLI_Command {
 			$assoc_args['date']
 		) );
 
+		if ( ! isset( $assoc_args['skip-post'] ) ) {
+			$rest_url     = defined( 'CAC_UPDATE_REST_URL' )     ? CAC_UPDATE_REST_URL     : 'https://dev.commons.gc.cuny.edu/wp-json';
+			$app_username = defined( 'CAC_UPDATE_APP_USERNAME' ) ? CAC_UPDATE_APP_USERNAME : '';
+			$app_password = defined( 'CAC_UPDATE_APP_PASSWORD' ) ? CAC_UPDATE_APP_PASSWORD : '';
+
+			if ( empty( $app_username ) || empty( $app_password ) ) {
+				WP_CLI::error( 'App password or username not configured. Define CAC_UPDATE_APP_USERNAME and CAC_UPDATE_APP_PASSWORD constants, or pass --skip-post to skip post creation.' );
+			}
+
+			WP_CLI::log( 'Verifying REST API credentials...' );
+			$auth_result = $this->check_rest_auth( $rest_url, $app_username, $app_password );
+			if ( true !== $auth_result ) {
+				WP_CLI::error( sprintf( 'REST API authentication failed (%s). Check CAC_UPDATE_APP_USERNAME and CAC_UPDATE_APP_PASSWORD, or pass --skip-post to skip post creation.', $auth_result ) );
+			}
+			WP_CLI::log( 'Credentials verified.' );
+		}
+
 		$this->set_up_blacklist( $assoc_args, 'major' );
 
 		foreach ( $types as $type ) {
+			WP_CLI::log( sprintf( "Checking for available %s updates (this may take a moment)...", $type ) );
 			$data = $this->prepare_major_update_for_type( $type );
 			WP_CLI::log( sprintf( "Identified %s items of type '%s' with major updates available.", count( $data ), $type ) );
 			$update_data['data'][ $type ] = $data;
@@ -253,9 +271,9 @@ class CAC_Command extends WP_CLI_Command {
 		$blog_post = $this->generate_major_update_blog_post( $update_data, $assoc_args );
 
 		// Authentication setup
-		$rest_url = defined('CAC_UPDATE_REST_URL') ? CAC_UPDATE_REST_URL : 'https://dev.commons.gc.cuny.edu/wp-json';
-		$app_password = defined('CAC_UPDATE_APP_PASSWORD') ? CAC_UPDATE_APP_PASSWORD : '';
-		$app_username = defined('CAC_UPDATE_APP_USERNAME') ? CAC_UPDATE_APP_USERNAME : '';
+		$rest_url     = defined( 'CAC_UPDATE_REST_URL' )     ? CAC_UPDATE_REST_URL     : 'https://dev.commons.gc.cuny.edu/wp-json';
+		$app_password = defined( 'CAC_UPDATE_APP_PASSWORD' ) ? CAC_UPDATE_APP_PASSWORD : '';
+		$app_username = defined( 'CAC_UPDATE_APP_USERNAME' ) ? CAC_UPDATE_APP_USERNAME : '';
 
 		if ( empty( $app_password ) || empty( $app_username ) ) {
 			WP_CLI::warning( 'App password or username not configured. Define CAC_UPDATE_APP_USERNAME and CAC_UPDATE_APP_PASSWORD constants to enable automatic post creation.' );
@@ -457,6 +475,48 @@ class CAC_Command extends WP_CLI_Command {
 		}
 
 		return $tag_ids;
+	}
+
+	/**
+	 * Verify REST API credentials by requesting a privileged context on the posts endpoint.
+	 *
+	 * We avoid /wp/v2/users/me because security plugins commonly block the users
+	 * endpoint entirely (returning 403) regardless of credential validity.
+	 * context=edit on the posts endpoint requires authentication and is not
+	 * typically restricted by hardening plugins.
+	 *
+	 * @param string $rest_url Base REST API URL.
+	 * @param string $username Username for authentication.
+	 * @param string $password App password for authentication.
+	 * @return true|string True on success, or a diagnostic error string on failure.
+	 */
+	protected function check_rest_auth( $rest_url, $username, $password ) {
+		$url = $rest_url . '/wp/v2/posts?context=edit&per_page=1';
+
+		$response = wp_remote_get(
+			$url,
+			array(
+				'headers' => array(
+					'Authorization' => 'Basic ' . base64_encode( $username . ':' . $password ),
+				),
+				'timeout' => 15,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return sprintf( 'Request to %s failed: %s', $url, $response->get_error_message() );
+		}
+
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( 200 === $code ) {
+			return true;
+		}
+
+		$body    = wp_remote_retrieve_body( $response );
+		$decoded = json_decode( $body, true );
+		$detail  = isset( $decoded['message'] ) ? $decoded['message'] : $body;
+
+		return sprintf( 'HTTP %d from %s: %s', $code, $url, $detail );
 	}
 
 	/**
