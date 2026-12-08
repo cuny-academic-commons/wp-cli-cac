@@ -7,6 +7,10 @@ if ( file_exists( __DIR__ . '/vendor/autoload.php' ) ) {
 // Register our command if WP-CLI is available.
 if ( defined( 'WP_CLI' ) ) {
 	WP_CLI::add_command( 'cac', 'CAC_Command' );
+
+	// Feed SVN-hosted themes into the normal theme update flow.
+	require_once __DIR__ . '/inc/class-cac-svn-theme-updates.php';
+	( new CAC_SVN_Theme_Updates() )->register();
 }
 
 class CAC_Command extends WP_CLI_Command {
@@ -99,15 +103,10 @@ class CAC_Command extends WP_CLI_Command {
 	 * Items that don't come from wordpress.org, checked against their vendors' public version feeds.
 	 *
 	 * Each source has a fetch_external_versions_{source}() method. Updates found here are only
-	 * reported; they have to be downloaded from 'get_from' and committed by hand.
+	 * reported; they have to be downloaded from 'get_from' and committed by hand. (Themes in the
+	 * WordPress.com SVN repo are updated like wordpress.org ones: see CAC_SVN_Theme_Updates.)
 	 */
 	protected $external_update_sources = array(
-		'wpcom-svn'     => array(
-			'label'    => 'WordPress.com SVN',
-			'type'     => 'theme',
-			'slugs'    => array( 'imbalance2', 'manifest' ),
-			'get_from' => 'https://wpcom-themes.svn.automattic.com/',
-		),
 		'woocommerce'   => array(
 			'label'    => 'WooThemes',
 			'type'     => 'theme',
@@ -1411,7 +1410,7 @@ class CAC_Command extends WP_CLI_Command {
 				continue;
 			}
 
-			$method    = 'fetch_external_versions_' . str_replace( '-', '_', $source );
+			$method    = 'fetch_external_versions_' . $source;
 			$available = $this->$method( $installed );
 
 			foreach ( $installed as $slug => $installed_version ) {
@@ -1489,10 +1488,10 @@ class CAC_Command extends WP_CLI_Command {
 	}
 
 	/**
-	 * Strip vendor suffixes such as '-wpcom' so versions compare numerically.
+	 * Trim stray whitespace from header versions so they compare cleanly.
 	 */
 	protected function normalize_external_version( $version ) {
-		return preg_replace( '/-wpcom$/', '', trim( $version ) );
+		return trim( $version );
 	}
 
 	/**
@@ -1510,23 +1509,6 @@ class CAC_Command extends WP_CLI_Command {
 		}
 
 		return wp_remote_retrieve_body( $response );
-	}
-
-	/**
-	 * Versions from the Version: header of each theme's style.css in the wpcom-themes SVN repo.
-	 */
-	protected function fetch_external_versions_wpcom_svn( $installed ) {
-		$versions = array();
-		foreach ( array_keys( $installed ) as $slug ) {
-			$body = $this->fetch_external_url( 'https://wpcom-themes.svn.automattic.com/' . rawurlencode( $slug ) . '/style.css' );
-			if ( is_wp_error( $body ) ) {
-				return $body;
-			}
-			if ( preg_match( '/^[ \t\/*#@]*Version:(.*)$/mi', $body, $matches ) ) {
-				$versions[ $slug ] = trim( $matches[1] );
-			}
-		}
-		return $versions;
 	}
 
 	/**
