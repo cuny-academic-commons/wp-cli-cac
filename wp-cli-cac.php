@@ -29,7 +29,7 @@ class CAC_Command extends WP_CLI_Command {
 			'bp-import-blog-activity',
 			'cac-group-admin-auto-add',
 			'contact-form-7', // #26189
-			'elementor',
+			// 'elementor' is handled by $linked_updates, with elementor-pro.
 			'event-organiser-ical-sync',
 			'event-tickets',
 			'forum-attachments-for-buddypress',
@@ -64,6 +64,36 @@ class CAC_Command extends WP_CLI_Command {
 		],
 		'theme'  => [],
 	];
+
+	/**
+	 * Plugins whose updates must run as a chain.
+	 *
+	 * Each key is a leader on wordpress.org; its follower is a premium plugin whose updates are
+	 * only visible from a site where it is active and licensed (check_url). The generic update
+	 * loops skip both; process_linked_updates() runs them in order:
+	 *
+	 * - the leader may move within the series the follower declares it is tested with
+	 *   (tested_header) whatever the follower's licence state;
+	 * - moving the leader past that series needs a valid follower licence, and is held with a
+	 *   warning otherwise;
+	 * - the follower is then checked and updated from check_url, in a new process so the new
+	 *   leader code is loaded;
+	 * - if the leader ends up past the follower's tested series, the command stops with an
+	 *   error naming the leader commit to revert.
+	 *
+	 * licence_check is PHP run with `wp eval` on check_url. It prints 'valid' or a reason.
+	 */
+	protected $linked_updates = array(
+		'elementor' => array(
+			'leader_file'   => 'elementor/elementor.php',
+			'follower'      => 'elementor-pro',
+			'follower_file' => 'elementor-pro/elementor-pro.php',
+			'tested_header' => 'Elementor tested up to',
+			// The only Elementor Pro licence on the network that is current (corebooks, blog 15905).
+			'check_url'     => 'corebooks.commons.gc.cuny.edu',
+			'licence_check' => 'if ( ! class_exists( "\\ElementorPro\\License\\API" ) ) { echo "pro-not-loaded"; return; } if ( "" === \\ElementorPro\\License\\Admin::get_license_key() ) { echo "no-key"; return; } $d = \\ElementorPro\\License\\API::get_license_data( true ); echo ! empty( $d["success"] ) ? "valid" : ( $d["error"] ?? ( $d["license"] ?? "invalid" ) );',
+		),
+	);
 
 	/**
 	 * Prepare a major update manifest and blog post.
@@ -202,6 +232,8 @@ class CAC_Command extends WP_CLI_Command {
 			$this->do_major_update_for_type( $type, $items );
 		}
 
+		$this->process_linked_updates( 'major', isset( $update_data->data->plugin ) ? (array) $update_data->data->plugin : array() );
+
 		WP_CLI::success( 'Major updates completed.' );
 	}
 
@@ -240,6 +272,11 @@ class CAC_Command extends WP_CLI_Command {
 					continue;
 				}
 
+				// Linked items run as a chain below.
+				if ( $this->is_linked( $type, $item_data['name'] ) ) {
+					continue;
+				}
+
 				$new_version = $item_data['update_version'];
 				$old_version = $item_data['version'];
 
@@ -260,6 +297,8 @@ class CAC_Command extends WP_CLI_Command {
 				remove_filter( 'locale', array( $this, 'set_locale' ) );
 			}
 		}
+
+		$this->process_linked_updates( 'minor', array() );
 	}
 
 	/**
@@ -776,6 +815,11 @@ class CAC_Command extends WP_CLI_Command {
 				continue;
 			}
 
+			// Followers are listed below, from the site that can see their updates.
+			if ( $this->is_linked( $type, $item_data['name'], 'follower' ) ) {
+				continue;
+			}
+
 			$new_version = $item_data['update_version'];
 			$old_version = $item_data['version'];
 
@@ -793,6 +837,10 @@ class CAC_Command extends WP_CLI_Command {
 			);
 
 			$updates[ $item_data['name'] ] = $item_update;
+		}
+
+		if ( 'plugin' === $type ) {
+			$updates = $this->add_linked_followers_to_manifest( $updates );
 		}
 
 		return $updates;
@@ -853,28 +901,18 @@ class CAC_Command extends WP_CLI_Command {
 		$updates = [];
 		$notify  = [];
 		foreach ( $items as $item ) {
+			// Linked items run as a chain from do_major_update().
+			if ( $this->is_linked( $type, $item->name ) ) {
+				continue;
+			}
+
 			if ( ! isset( $available_updates[ $item->name ] ) ) {
 				continue;
 			}
 
-			$available_version = $available_updates[ $item->name ]['update_version'];
-
-			$version_compare = $this->version_compare( $available_version, $item->update_series );
-
-			if ( ! $version_compare['is_major_update'] ) {
-				$updates[ $item->name ] = 'latest';
-				continue;
-			}
-
-			$versions = $this->wporg_get_all_versions( $type, $item->name );
-
-			foreach ( $versions as $v ) {
-				$v_version_compare = $this->version_compare( $v, $item->update_series );
-
-				if ( ! $v_version_compare['is_major_update'] ) {
-					$updates[ $item->name ] = $v;
-					break;
-				}
+			$target = $this->resolve_major_target( $type, $item->name, $item->update_series, $available_updates[ $item->name ]['update_version'] );
+			if ( null !== $target ) {
+				$updates[ $item->name ] = $target;
 			}
 
 			// If this needs a notification.
@@ -970,6 +1008,327 @@ class CAC_Command extends WP_CLI_Command {
 		);
 
 		return $versions;
+	}
+
+	/**
+	 * Picks the version a major update moves to: 'latest' when the available version is in the
+	 * manifest's series, else the newest wordpress.org release in that series, else null.
+	 *
+	 * @param string $type              'plugin' or 'theme'.
+	 * @param string $slug              Slug.
+	 * @param string $update_series     Series from the manifest, e.g. '4.5'.
+	 * @param string $available_version Version the update check offers.
+	 * @return string|null
+	 */
+	protected function resolve_major_target( $type, $slug, $update_series, $available_version ) {
+		$version_compare = $this->version_compare( $available_version, $update_series );
+
+		if ( ! $version_compare['is_major_update'] ) {
+			return 'latest';
+		}
+
+		foreach ( $this->wporg_get_all_versions( $type, $slug ) as $v ) {
+			$v_version_compare = $this->version_compare( $v, $update_series );
+
+			if ( ! $v_version_compare['is_major_update'] ) {
+				return $v;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Whether a slug is part of a linked update chain.
+	 *
+	 * @param string $type 'plugin' or 'theme'.
+	 * @param string $slug Slug.
+	 * @param string $role 'leader', 'follower' or 'any'.
+	 * @return bool
+	 */
+	protected function is_linked( $type, $slug, $role = 'any' ) {
+		if ( 'plugin' !== $type ) {
+			return false;
+		}
+
+		foreach ( $this->linked_updates as $leader => $link ) {
+			if ( 'follower' !== $role && $slug === $leader ) {
+				return true;
+			}
+			if ( 'leader' !== $role && $slug === $link['follower'] ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Adds each follower to the major update manifest when its leader is in it, or when the
+	 * follower itself has a major update visible from its check site.
+	 *
+	 * @param array $updates Manifest items for plugins, keyed by slug.
+	 * @return array
+	 */
+	protected function add_linked_followers_to_manifest( $updates ) {
+		foreach ( $this->linked_updates as $leader => $link ) {
+			$follower = $link['follower'];
+
+			if ( in_array( $follower, $this->update_blacklist['plugin'], true ) ) {
+				continue;
+			}
+
+			$licence = $this->check_linked_licence( $link );
+			if ( 'valid' !== $licence ) {
+				WP_CLI::warning( sprintf( '%s licence on %s is not usable (%s). %s cannot be updated, and %s is held to the series %s is tested with.', $follower, $link['check_url'], $licence, $follower, $leader, $follower ) );
+			}
+
+			$follower_update = 'valid' === $licence ? $this->get_linked_follower_update( $link ) : null;
+			$follower_major  = $follower_update && $this->version_compare( $follower_update['update_version'], $follower_update['version'] )['is_major_update'];
+
+			if ( ! isset( $updates[ $leader ] ) && ! $follower_major ) {
+				continue;
+			}
+
+			$updates[ $follower ] = array(
+				'name'          => $follower,
+				'title'         => $follower_update ? $follower_update['title'] : $follower,
+				'update_series' => isset( $updates[ $leader ] ) ? sprintf( 'follows %s', $updates[ $leader ]['title'] ) : $this->version_compare( $follower_update['update_version'], '0' )['update_series'],
+			);
+		}
+
+		return $updates;
+	}
+
+	/**
+	 * Runs each linked chain: leader first, then follower from its check site.
+	 *
+	 * @param string $run      'minor' or 'major'.
+	 * @param array  $manifest Major update manifest items for plugins, keyed by slug (objects).
+	 */
+	protected function process_linked_updates( $run, $manifest ) {
+		$this->maybe_register_gh_command();
+
+		$failures = array();
+		foreach ( $this->linked_updates as $leader => $link ) {
+			$failure = $this->process_linked_update( $run, $leader, $link, $manifest );
+			if ( $failure ) {
+				$failures[] = $failure;
+			}
+		}
+
+		if ( $failures ) {
+			WP_CLI::error( implode( "\n", $failures ) );
+		}
+	}
+
+	/**
+	 * Runs one linked chain. Returns an error message when the leader ends up past the
+	 * follower's tested series, or null.
+	 *
+	 * @param string $run      'minor' or 'major'.
+	 * @param string $leader   Leader slug.
+	 * @param array  $link     Entry from $linked_updates.
+	 * @param array  $manifest Major update manifest items for plugins, keyed by slug.
+	 * @return string|null
+	 */
+	protected function process_linked_update( $run, $leader, $link, $manifest ) {
+		$follower = $link['follower'];
+
+		WP_CLI::log( sprintf( 'Linked update: %s, then %s (checked from %s).', $leader, $follower, $link['check_url'] ) );
+
+		$licence = $this->check_linked_licence( $link );
+		if ( 'valid' !== $licence ) {
+			WP_CLI::warning( sprintf( '%s licence on %s is not usable (%s). %s will not be updated, and %s is held to the series %s is tested with.', $follower, $link['check_url'], $licence, $follower, $leader, $follower ) );
+		}
+
+		// Leader, from the main site's update list.
+		if ( ! in_array( $leader, $this->update_blacklist['plugin'], true ) ) {
+			$available = $this->get_available_updates_for_type( 'plugin' );
+			$target    = null;
+
+			if ( is_array( $available ) && isset( $available[ $leader ] ) ) {
+				$installed = $available[ $leader ]['version'];
+				$offered   = $available[ $leader ]['update_version'];
+
+				if ( 'minor' === $run ) {
+					if ( ! $this->version_compare( $offered, $installed )['is_major_update'] ) {
+						$target = 'latest';
+					}
+				} elseif ( isset( $manifest[ $leader ] ) ) {
+					$target = $this->resolve_major_target( 'plugin', $leader, $manifest[ $leader ]->update_series, $offered );
+				}
+
+				if ( null !== $target ) {
+					$target_version = 'latest' === $target ? $offered : $target;
+					$tested         = $this->get_linked_tested_version( $link );
+
+					if ( '' === $tested ) {
+						WP_CLI::warning( sprintf( 'Holding %s at %s: %s has no "%s" header.', $leader, $installed, $follower, $link['tested_header'] ) );
+						$target = null;
+					} elseif ( $this->series_exceeds( $target_version, $tested ) && 'valid' !== $licence ) {
+						WP_CLI::warning( sprintf( 'Holding %s at %s: %s is past the %s series that %s is tested with, and %s cannot be updated (%s).', $leader, $installed, $target_version, $this->version_compare( $tested, '0' )['update_series'], $follower, $follower, $licence ) );
+						$target = null;
+					}
+				}
+			}
+
+			if ( null !== $target ) {
+				add_filter( 'locale', array( $this, 'set_locale' ) );
+				WP_CLI::run_command( array( 'gh', 'plugin', 'update', $leader ), 'latest' === $target ? array() : array( 'version' => $target ) );
+				remove_filter( 'locale', array( $this, 'set_locale' ) );
+			}
+		}
+
+		// Follower, from its check site, in a new process so the new leader code loads.
+		if ( 'valid' === $licence && ! in_array( $follower, $this->update_blacklist['plugin'], true ) ) {
+			$follower_update = $this->get_linked_follower_update( $link );
+
+			if ( ! $follower_update ) {
+				WP_CLI::log( sprintf( 'No %s update offered on %s.', $follower, $link['check_url'] ) );
+			} elseif ( 'minor' === $run && $this->version_compare( $follower_update['update_version'], $follower_update['version'] )['is_major_update'] ) {
+				WP_CLI::log( sprintf( 'Leaving %s %s -> %s for the major release.', $follower, $follower_update['version'], $follower_update['update_version'] ) );
+			} else {
+				$result = WP_CLI::runcommand(
+					sprintf( 'gh plugin update %s --url=%s', escapeshellarg( $follower ), escapeshellarg( $link['check_url'] ) ),
+					array(
+						'return'     => 'all',
+						'launch'     => true,
+						'exit_error' => false,
+					)
+				);
+				WP_CLI::log( trim( $result->stdout ) );
+				if ( 0 !== (int) $result->return_code ) {
+					WP_CLI::warning( sprintf( '%s update failed: %s', $follower, trim( $result->stderr ) ) );
+				}
+			}
+		}
+
+		// The leader must not end up past what the follower is tested with.
+		$leader_version = $this->get_plugin_file_header( $link['leader_file'], 'Version' );
+		$tested         = $this->get_linked_tested_version( $link );
+
+		if ( '' !== $tested && $this->series_exceeds( $leader_version, $tested ) ) {
+			return sprintf(
+				'%s is now %s, but %s is tested only with %s. Update %s by hand, or revert the %s commit (%s) before release.',
+				$leader,
+				$leader_version,
+				$follower,
+				$tested,
+				$follower,
+				$leader,
+				$this->get_last_commit_for( 'wp-content/plugins/' . dirname( $link['leader_file'] ) )
+			);
+		}
+
+		return null;
+	}
+
+	/**
+	 * Runs the link's licence check on its check site.
+	 *
+	 * @param array $link Entry from $linked_updates.
+	 * @return string 'valid', or the reason it is not.
+	 */
+	protected function check_linked_licence( $link ) {
+		$result = WP_CLI::runcommand(
+			sprintf( 'eval %s --url=%s', escapeshellarg( $link['licence_check'] ), escapeshellarg( $link['check_url'] ) ),
+			array(
+				'return'     => 'all',
+				'launch'     => true,
+				'exit_error' => false,
+			)
+		);
+
+		if ( 0 !== (int) $result->return_code ) {
+			return 'check failed: ' . trim( strtok( (string) $result->stderr, "\n" ) );
+		}
+
+		// Keep the last line: plugins can print notices before it.
+		$lines = preg_split( '/\R/', trim( $result->stdout ) );
+
+		return '' === end( $lines ) ? 'no answer' : end( $lines );
+	}
+
+	/**
+	 * Asks the follower's check site whether an update is offered.
+	 *
+	 * @param array $link Entry from $linked_updates.
+	 * @return array|null name, title, version and update_version, or null when none is offered.
+	 */
+	protected function get_linked_follower_update( $link ) {
+		$opts = array(
+			'return'     => 'all',
+			'launch'     => true,
+			'exit_error' => false,
+		);
+		$url  = escapeshellarg( $link['check_url'] );
+
+		WP_CLI::runcommand( sprintf( 'transient delete update_plugins --network --url=%s', $url ), $opts );
+
+		$result = WP_CLI::runcommand( sprintf( 'plugin list --name=%s --fields=name,title,version,update_version --format=json --url=%s', escapeshellarg( $link['follower'] ), $url ), $opts );
+		$rows   = json_decode( trim( $result->stdout ), true );
+
+		if ( empty( $rows[0]['update_version'] ) ) {
+			return null;
+		}
+
+		return $rows[0];
+	}
+
+	/**
+	 * Reads the leader series the follower declares it is tested with, from the file on disk.
+	 *
+	 * @param array $link Entry from $linked_updates.
+	 * @return string Version, or '' when the header is missing.
+	 */
+	protected function get_linked_tested_version( $link ) {
+		return $this->get_plugin_file_header( $link['follower_file'], $link['tested_header'] );
+	}
+
+	/**
+	 * Reads one header from a plugin's main file on disk.
+	 *
+	 * @param string $file   Plugin basename, e.g. 'elementor/elementor.php'.
+	 * @param string $header Header name.
+	 * @return string
+	 */
+	protected function get_plugin_file_header( $file, $header ) {
+		$path = WP_PLUGIN_DIR . '/' . $file;
+		if ( ! file_exists( $path ) ) {
+			return '';
+		}
+
+		$data = get_file_data( $path, array( 'value' => $header ) );
+
+		return trim( (string) $data['value'] );
+	}
+
+	/**
+	 * Whether a version's x.y series is past another version's x.y series.
+	 *
+	 * @param string $version Version to test.
+	 * @param string $limit   Version whose series is the limit.
+	 * @return bool
+	 */
+	protected function series_exceeds( $version, $limit ) {
+		$v = array_map( 'intval', array_pad( explode( '.', $version ), 2, '0' ) );
+		$l = array_map( 'intval', array_pad( explode( '.', $limit ), 2, '0' ) );
+
+		return $v[0] > $l[0] || ( $v[0] === $l[0] && $v[1] > $l[1] );
+	}
+
+	/**
+	 * Short hash and subject of the last commit touching a path, for revert instructions.
+	 *
+	 * @param string $path Path relative to the repo root.
+	 * @return string
+	 */
+	protected function get_last_commit_for( $path ) {
+		$dir = defined( 'WP_CLI_GIT_HELPER_REPO_ROOT' ) ? WP_CLI_GIT_HELPER_REPO_ROOT : ABSPATH;
+		$out = shell_exec( sprintf( 'git -C %s log -1 --format=%s -- %s 2>/dev/null', escapeshellarg( $dir ), escapeshellarg( '%h %s' ), escapeshellarg( $path ) ) );
+
+		return trim( (string) $out ) ?: 'unknown';
 	}
 
 	public function set_locale( $locale ) {
