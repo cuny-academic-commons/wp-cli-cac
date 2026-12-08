@@ -96,6 +96,52 @@ class CAC_Command extends WP_CLI_Command {
 	);
 
 	/**
+	 * Items that don't come from wordpress.org, checked against their vendors' public version feeds.
+	 *
+	 * Each source has a fetch_external_versions_{source}() method. Updates found here are only
+	 * reported; they have to be downloaded from 'get_from' and committed by hand.
+	 */
+	protected $external_update_sources = array(
+		'wpcom-svn'     => array(
+			'label'    => 'WordPress.com SVN',
+			'type'     => 'theme',
+			'slugs'    => array( 'imbalance2', 'manifest' ),
+			'get_from' => 'https://wpcom-themes.svn.automattic.com/',
+		),
+		'woocommerce'   => array(
+			'label'    => 'WooThemes',
+			'type'     => 'theme',
+			'slugs'    => array( 'abstract', 'aperture', 'backstage', 'bigeasy', 'canvas', 'coda', 'continuum', 'crisp', 'object', 'papercut', 'simplicity', 'spectrum', 'themorningafter' ),
+			'get_from' => 'https://woocommerce.com/my-account/downloads/ (these products are retired, so downloads may no longer be offered)',
+		),
+		'themify'       => array(
+			'label'    => 'Themify',
+			'type'     => 'theme',
+			'slugs'    => array( 'basic' ),
+			'get_from' => 'https://themify.me/member',
+		),
+		'elegantthemes' => array(
+			'label'    => 'Elegant Themes',
+			'type'     => 'theme',
+			'slugs'    => array( 'DailyNotes', 'ArtSee', '13Floor', 'eNews', 'Lucid', 'Basic', 'Cion', 'AskIt' ),
+			'get_from' => 'https://www.elegantthemes.com/members-area/',
+		),
+		'gravityforms'  => array(
+			'label'    => 'Gravity Forms',
+			'type'     => 'plugin',
+			'slugs'    => array( 'gravityforms' ),
+			'get_from' => 'https://www.gravityforms.com/my-account/',
+		),
+	);
+
+	/**
+	 * Items with no public version feed, which still have to be checked by hand.
+	 */
+	protected $manual_update_checks = array(
+		'ThemeTrust "reveal": no public version feed (its changelog stops at 1.1.2). Check https://themetrust.com/downloads/reveal-wordpress-theme/.',
+	);
+
+	/**
 	 * Prepare a major update manifest and blog post.
 	 *
 	 * ## OPTIONS
@@ -197,12 +243,7 @@ class CAC_Command extends WP_CLI_Command {
 			$this->create_major_update_blog_post( $update_data, $assoc_args );
 		}
 
-		WP_CLI::log( 'Don\'t forget to manually check WooThemes for available updates.' );
-		WP_CLI::log( 'Also, don\'t forget to manually check https://wpcom-themes.svn.automattic.com for updates to "imbalance2" and "manifest".' );
-		WP_CLI::log( 'Also, don\'t forget to manually check http://themetrust.com for updates to "reveal".' );
-		WP_CLI::log( 'Also, don\'t forget to manually check https://themify.me/themes/basic for updates to "basic".' );
-		WP_CLI::log( 'Also, don\'t forget to manually check https://elegantthemes.com for updates to "DailyNotes", "ArtSee", "13Floor", "eNews", "Lucid", "Basic", "Cion", "AskIt".' );
-		WP_CLI::log( 'Look for Gravity Forms updates' );
+		$this->check_external_updates();
 
 		WP_CLI::success( 'All done! Be sure to review the release manifest (.cac-major-update.json) before checking into the repo.' );
 	}
@@ -1329,6 +1370,257 @@ class CAC_Command extends WP_CLI_Command {
 		$out = shell_exec( sprintf( 'git -C %s log -1 --format=%s -- %s 2>/dev/null', escapeshellarg( $dir ), escapeshellarg( '%h %s' ), escapeshellarg( $path ) ) );
 
 		return trim( (string) $out ) ?: 'unknown';
+	}
+
+	/**
+	 * Check for updates to themes and plugins that don't come from wordpress.org.
+	 *
+	 * Compares installed versions against the vendors' public version feeds (see
+	 * $external_update_sources). Nothing is updated: available updates must be downloaded
+	 * by hand. Also run at the end of prepare_major_update.
+	 */
+	public function check_external_updates( $args = array(), $assoc_args = array() ) {
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+
+		WP_CLI::log( 'Checking for updates to items not hosted on wordpress.org...' );
+
+		$rows         = array();
+		$failed       = array();
+		$update_count = array();
+
+		foreach ( $this->external_update_sources as $source => $config ) {
+			$installed = array();
+			foreach ( $config['slugs'] as $slug ) {
+				$version = $this->get_installed_version( $config['type'], $slug );
+				if ( null === $version ) {
+					$rows[] = array(
+						'name'      => $slug,
+						'source'    => $config['label'],
+						'installed' => '-',
+						'available' => '-',
+						'status'    => 'not installed',
+					);
+					continue;
+				}
+				$installed[ $slug ] = $version;
+			}
+
+			if ( empty( $installed ) ) {
+				continue;
+			}
+
+			$method    = 'fetch_external_versions_' . str_replace( '-', '_', $source );
+			$available = $this->$method( $installed );
+
+			foreach ( $installed as $slug => $installed_version ) {
+				if ( is_wp_error( $available ) ) {
+					$status            = 'check failed';
+					$available_version = '?';
+				} elseif ( empty( $available[ $slug ] ) ) {
+					$status            = 'not found in feed';
+					$available_version = '?';
+				} else {
+					$available_version = $available[ $slug ];
+					if ( version_compare( $this->normalize_external_version( $available_version ), $this->normalize_external_version( $installed_version ), '>' ) ) {
+						$status = 'UPDATE AVAILABLE';
+						$update_count[ $source ] = isset( $update_count[ $source ] ) ? $update_count[ $source ] + 1 : 1;
+					} else {
+						$status = 'up to date';
+					}
+				}
+
+				$rows[] = array(
+					'name'      => $slug,
+					'source'    => $config['label'],
+					'installed' => $installed_version,
+					'available' => $available_version,
+					'status'    => $status,
+				);
+			}
+
+			if ( is_wp_error( $available ) ) {
+				$failed[ $source ] = $available->get_error_message();
+			}
+		}
+
+		WP_CLI\Utils\format_items( 'table', $rows, array( 'name', 'source', 'installed', 'available', 'status' ) );
+
+		foreach ( $update_count as $source => $count ) {
+			$config = $this->external_update_sources[ $source ];
+			WP_CLI::warning( sprintf( '%d %s update(s) available. Download from %s', $count, $config['label'], $config['get_from'] ) );
+		}
+
+		foreach ( $failed as $source => $message ) {
+			$config = $this->external_update_sources[ $source ];
+			WP_CLI::warning( sprintf( 'Could not check %s (%s). Check %s by hand.', $config['label'], $message, $config['get_from'] ) );
+		}
+
+		foreach ( $this->manual_update_checks as $message ) {
+			WP_CLI::log( 'Check by hand: ' . $message );
+		}
+	}
+
+	/**
+	 * Installed version of a theme or plugin, or null if it isn't installed.
+	 *
+	 * @param string $type 'theme' or 'plugin'.
+	 * @param string $slug Directory name.
+	 * @return string|null
+	 */
+	protected function get_installed_version( $type, $slug ) {
+		if ( 'theme' === $type ) {
+			$theme = wp_get_theme( $slug );
+			return $theme->exists() ? trim( $theme->get( 'Version' ) ) : null;
+		}
+
+		$plugins = get_plugins();
+		if ( isset( $plugins[ "$slug/$slug.php" ] ) ) {
+			return trim( $plugins[ "$slug/$slug.php" ]['Version'] );
+		}
+		foreach ( $plugins as $file => $data ) {
+			if ( 0 === strpos( $file, "$slug/" ) ) {
+				return trim( $data['Version'] );
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Strip vendor suffixes such as '-wpcom' so versions compare numerically.
+	 */
+	protected function normalize_external_version( $version ) {
+		return preg_replace( '/-wpcom$/', '', trim( $version ) );
+	}
+
+	/**
+	 * GET a URL and return its body, or a WP_Error.
+	 */
+	protected function fetch_external_url( $url ) {
+		$response = wp_remote_get( $url, array( 'timeout' => 30 ) );
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( 200 !== $code ) {
+			return new WP_Error( 'http_error', sprintf( 'HTTP %d from %s', $code, $url ) );
+		}
+
+		return wp_remote_retrieve_body( $response );
+	}
+
+	/**
+	 * Versions from the Version: header of each theme's style.css in the wpcom-themes SVN repo.
+	 */
+	protected function fetch_external_versions_wpcom_svn( $installed ) {
+		$versions = array();
+		foreach ( array_keys( $installed ) as $slug ) {
+			$body = $this->fetch_external_url( 'https://wpcom-themes.svn.automattic.com/' . rawurlencode( $slug ) . '/style.css' );
+			if ( is_wp_error( $body ) ) {
+				return $body;
+			}
+			if ( preg_match( '/^[ \t\/*#@]*Version:(.*)$/mi', $body, $matches ) ) {
+				$versions[ $slug ] = trim( $matches[1] );
+			}
+		}
+		return $versions;
+	}
+
+	/**
+	 * Versions from the top entry of each product's woocommerce.com changelog.
+	 */
+	protected function fetch_external_versions_woocommerce( $installed ) {
+		$versions = array();
+		foreach ( array_keys( $installed ) as $slug ) {
+			$body = $this->fetch_external_url( 'https://woocommerce.com/changelogs/' . rawurlencode( $slug ) . '/changelog.txt' );
+			if ( is_wp_error( $body ) ) {
+				return $body;
+			}
+			if ( preg_match( '/version\s+([0-9]+(?:\.[0-9]+)+)/i', $body, $matches ) ) {
+				$versions[ $slug ] = $matches[1];
+			}
+		}
+		return $versions;
+	}
+
+	/**
+	 * Versions from Themify's versions.xml, the feed its own updater reads.
+	 */
+	protected function fetch_external_versions_themify( $installed ) {
+		$body = $this->fetch_external_url( 'https://themify.me/versions/versions.xml' );
+		if ( is_wp_error( $body ) ) {
+			return $body;
+		}
+
+		$xml = simplexml_load_string( $body );
+		if ( false === $xml ) {
+			return new WP_Error( 'bad_xml', 'Could not parse versions.xml' );
+		}
+
+		$versions = array();
+		foreach ( $xml->version as $version ) {
+			$name = (string) $version['name'];
+			if ( isset( $installed[ $name ] ) && 'theme' === (string) $version['type'] ) {
+				$versions[ $name ] = trim( (string) $version );
+			}
+		}
+		return $versions;
+	}
+
+	/**
+	 * Versions from the Elegant Themes update API, which answers without credentials.
+	 *
+	 * The API lists only themes that are out of date, so a theme it leaves out is current.
+	 */
+	protected function fetch_external_versions_elegantthemes( $installed ) {
+		$response = wp_remote_post(
+			'https://www.elegantthemes.com/api/api.php',
+			array(
+				'timeout' => 30,
+				'body'    => array(
+					'action'           => 'check_theme_updates',
+					'installed_themes' => $installed,
+				),
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+		if ( 200 !== wp_remote_retrieve_response_code( $response ) ) {
+			return new WP_Error( 'http_error', sprintf( 'HTTP %d from the Elegant Themes API', wp_remote_retrieve_response_code( $response ) ) );
+		}
+
+		$data = @unserialize( wp_remote_retrieve_body( $response ), array( 'allowed_classes' => false ) );
+		if ( ! is_array( $data ) ) {
+			return new WP_Error( 'bad_response', 'Unexpected response from the Elegant Themes API' );
+		}
+
+		$versions = $installed;
+		foreach ( $installed as $slug => $version ) {
+			if ( isset( $data[ $slug ]['new_version'] ) ) {
+				$versions[ $slug ] = $data[ $slug ]['new_version'];
+			}
+		}
+		return $versions;
+	}
+
+	/**
+	 * Latest Gravity Forms version, from the top heading of its public changelog.
+	 */
+	protected function fetch_external_versions_gravityforms( $installed ) {
+		$body = $this->fetch_external_url( 'https://docs.gravityforms.com/gravityforms-change-log/' );
+		if ( is_wp_error( $body ) ) {
+			return $body;
+		}
+
+		if ( ! preg_match( '/<h[1-4][^>]*>\s*(?:<[^>]+>\s*)*([0-9]+(?:\.[0-9]+)+)/', $body, $matches ) ) {
+			return new WP_Error( 'bad_response', 'Could not find a version in the changelog' );
+		}
+
+		return array( 'gravityforms' => $matches[1] );
 	}
 
 	public function set_locale( $locale ) {
