@@ -28,6 +28,7 @@ class CAC_Command extends WP_CLI_Command {
 			'bp-groupblog',
 			'bp-import-blog-activity',
 			'cac-group-admin-auto-add',
+			'contact-form-7', // #26189
 			'elementor',
 			'event-organiser-ical-sync',
 			'event-tickets',
